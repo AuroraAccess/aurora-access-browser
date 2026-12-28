@@ -46,20 +46,30 @@ const ALLOW_DOMAINS = new Set([
   'appleid.apple.com', 'id.rambler.ru', 'oauth.yandex.ru',
 ])
 
+// Common multi-label public suffixes (eTLD). A real Public Suffix List is
+// overkill here, but the old regex matched every ".com"-style suffix and
+// returned the last THREE labels for any 4-label host (a.b.example.com →
+// b.example.com). A small explicit set handles the realistic cases.
+const TWO_LEVEL_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au',
+  'co.jp', 'ne.jp', 'or.jp', 'ac.jp',
+  'co.nz', 'co.in', 'co.kr', 'co.za', 'co.il', 'co.id',
+  'com.br', 'com.cn', 'com.hk', 'com.sg', 'com.tw', 'com.mx', 'com.ar',
+  'com.tr', 'com.ua', 'com.by', 'com.kz', 'com.ru',
+])
+
 function registrableDomain(host) {
   if (!host) return ''
-  let h = host.toLowerCase()
+  let h = String(host).toLowerCase().replace(/\.+$/, '')
   if (h.startsWith('www.')) h = h.slice(4)
-  // Cheap eTLD+1 for the common two-level TLDs we may meet.
-  const twoLevel = /(\.com|\.co|\.net|\.org|\.gov|\.edu|\.az|\.ru|\.uk|\.tr|\.de|\.io|\.ua|\.by|\.kz)$/i
-  const parts = h.split('.')
-  if (parts.length > 2) {
-    const last2 = '.' + parts.slice(-2).join('.')
-    if (twoLevel.test(last2) && parts.length > 3) {
-      return parts.slice(-3).join('.')
-    }
+  const parts = h.split('.').filter(Boolean)
+  if (parts.length <= 2) return parts.join('.')
+  const last2 = parts.slice(-2).join('.')
+  if (TWO_LEVEL_SUFFIXES.has(last2)) {
+    return parts.slice(-3).join('.')
   }
-  return parts.slice(-2).join('.')
+  return last2
 }
 
 function isTrackerUrl(url) {
@@ -86,16 +96,24 @@ class Privacy {
     this.traffic = new Map()          // site domain -> { requests, bytesIn, trackers }
     this.recentBlocked = []           // last 100 blocked requests [{host, url, ts}]
     this.startedAt = Date.now()
+    this._sessions = new WeakSet()
+    this._isHttpsExempt = () => false
   }
 
   /**
-   * Register the SINGLE webRequest guard for the session.
-   * Electron's onBeforeRequest supports only one listener, so the
-   * Strict-HTTPS block and tracker blocking must live together here.
-   * `isHttpsExempt` comes from main.js and decides which URLs may use http://.
+   * Register the SINGLE webRequest guard on one session.
+   * Electron's onBeforeRequest supports only one listener PER SESSION, so the
+   * Strict-HTTPS block and tracker blocking must live together here, and every
+   * session the browser uses (default + every webview/translate/updater
+   * partition) must be passed explicitly: listeners on `defaultSession` do
+   * NOT fire for requests made by partitioned <webview> sessions.
+   * Idempotent per session object.
    */
-  attach({ isHttpsExempt }) {
-    const ses = session.defaultSession
+  attachSession(ses) {
+    if (!ses || !ses.webRequest || !ses.webRequest.onBeforeRequest) return
+    if (this._sessions.has(ses)) return
+    this._sessions.add(ses)
+    const isHttpsExempt = (url) => this._isHttpsExempt(url)
 
     ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
       const isMainFrame = details.resourceType === 'mainFrame'
@@ -145,6 +163,25 @@ class Privacy {
     })
   }
 
+  /**
+   * Register the guard on the default session plus every supplied session
+   * (webview partitions, RAM video/translate sessions, updater).
+   * `sessions` may be omitted for backwards compatibility with the old
+   * default-session-only caller.
+   */
+  attach({ isHttpsExempt, sessions } = {}) {
+    if (typeof isHttpsExempt === 'function') this._isHttpsExempt = isHttpsExempt
+    const list = Array.isArray(sessions) && sessions.length > 0
+      ? sessions
+      : [session.defaultSession]
+    for (const ses of list) this.attachSession(ses)
+  }
+
+  /** Allow late-created sessions to pick up the same guard. */
+  attachNewSession(ses) {
+    this.attachSession(ses)
+  }
+
   getStats() {
     const sites = [...this.traffic.entries()]
       .map(([domain, s]) => ({ domain, ...s }))
@@ -178,4 +215,4 @@ class Privacy {
   }
 }
 
-module.exports = { Privacy }
+module.exports = { Privacy, registrableDomain }

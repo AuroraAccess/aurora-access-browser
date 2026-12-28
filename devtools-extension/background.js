@@ -9,7 +9,24 @@
 'use strict';
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Only our own extension pages may ask for a fetch, and only http(s) —
+  // file:/chrome:/data: URLs must never become a local-file read gadget.
+  if (!sender || sender.id !== chrome.runtime.id) {
+    sendResponse({ ok: false, error: 'unauthorized sender' });
+    return false;
+  }
   if (message && message.type === 'fetchUrl' && typeof message.url === 'string') {
+    let parsed;
+    try {
+      parsed = new URL(message.url);
+    } catch (_) {
+      sendResponse({ ok: false, error: 'invalid url' });
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      sendResponse({ ok: false, error: 'unsupported scheme' });
+      return false;
+    }
     const url = message.url;
     fetch(url)
       .then(async (response) => {

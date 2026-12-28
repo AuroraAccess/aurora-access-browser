@@ -7,11 +7,13 @@
  *   2. Fallback: the very endpoint Lingva itself scrapes — Google's public
  *      `client=gtx` translate API (no key, used by hundreds of OSS apps).
  *
- * ALL requests go through an isolated Electron session with `cache: false`
- * (no disk artifacts), the canonical masked User-Agent and the user's proxy
- * (passed by url from main.js) — the real UA/fingerprint of the app is not
- * what the API sees on those requests, and no cookies are stored.
- * Results are cached in RAM only, keyed by text+lang pair.
+ * PRIVACY NOTE: the selected text IS sent to the translation provider that
+ * answers (Google's public gtx endpoint, MyMemory, or a Lingva instance) —
+ * there is no local translation model. What IS isolated: requests use a
+ * separate RAM-only session (`cache: false`), the canonical masked
+ * User-Agent, the user's proxy, and no cookies from the browsing profile;
+ * the visited site's own scripts never see the request. Results are cached
+ * in RAM only, keyed by text+lang pair.
  */
 
 const LINGVA_INSTANCES = [

@@ -11,7 +11,10 @@ const path = require('path')
 function writeFileAtomic(filePath, data, options = {}) {
   const dir = path.dirname(filePath)
   const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${Date.now()}`)
-  fs.writeFileSync(tmp, data, options) // sync single-threaded write, mode/encoding passed through
+  // Vault, history and verify files hold sensitive material: default to
+  // owner-only permissions (0600) instead of inheriting the process umask
+  // (which is commonly 022 → world-readable 0644). Callers may override.
+  fs.writeFileSync(tmp, data, { mode: 0o600, ...options })
   try {
     fs.renameSync(tmp, filePath)
   } catch (err) {

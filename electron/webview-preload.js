@@ -645,8 +645,9 @@ ipcRenderer.on('vault-autofill-menu', (event, { entries }) => {
 // ─── Inline Selection Translate (glass-morphism tooltip) ────────────
 // Selection capture + floating toolbar built entirely in the page. The
 // translation request goes to the MAIN process (page:translate-text),
-// which contacts Lingva/gtx from an isolated RAM session — the visited
-// site sees none of it, and no third-party script sees the selection.
+// which contacts the translation provider (Lingva/gtx/MyMemory) from an
+// isolated RAM session — the visited site's own scripts never see the
+// request. The selected text is sent to the translation provider itself.
 (function () {
   let bar = null;
   let barFor = null;      // selection text the bar was built for

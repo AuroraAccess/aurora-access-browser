@@ -44,7 +44,7 @@ sudo xattr -cr /Applications/Aurora\ Access\ Browser.app
 Everything shown in the UI is measured, not simulated.
 - **Strict HTTPS**: Cleartext HTTP is blocked and TLS certificate errors fail hard — no bypass.
 - **Security Center**: Live CPU/RAM telemetry, vault status and active protection layers (all real data from the OS).
-- **Tracker Blocking**: Known tracking/ad domains (Disconnect-style list) are actually cancelled via `webRequest`, with per-domain counters.
+- **Tracker Blocking**: Known tracking/ad domains (Disconnect-style list) are actually cancelled via `webRequest` on every browsing session/partition (not only the UI window), with per-domain counters.
 - **Permission Gate**: Geolocation, camera, microphone, notifications and other sensitive permissions are denied for external sites.
 - **Sandboxed**: Renderer sandbox enabled, context isolation on, hardened `will-attach-webview`.
 
@@ -59,6 +59,8 @@ Vault-wide password analysis: strength estimation (entropy-based), duplicate det
 
 ### 🔐 Cryptographic Vault
 AES-256-GCM encrypted password storage with PBKDF2 key derivation, unlock/lock lifecycle and login capture/autofill.
+
+> **Translation privacy:** inline selection translation sends the selected text to a public translation provider (Google's keyless `gtx` endpoint, MyMemory, or a Lingva instance) from an isolated RAM-only session. The visited site's scripts never see the request, but the selected text does leave the machine.
 
 ### 🌌 Immersive UI Concept
 - **Stealth Design**: Minimalist, edge-to-edge layout with glass-morphism effects.

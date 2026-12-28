@@ -42,6 +42,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     save: (url, user, pass, twoFactorSecret) => ipcRenderer.invoke('vault:save', url, user, pass, twoFactorSecret),
     get:  ()                => ipcRenderer.invoke('vault:get'),
     findForUrl: (url)       => ipcRenderer.invoke('vault:find-for-url', url),
+    matchesLogin: (url, user, password) => ipcRenderer.invoke('vault:match-login', url, user, password),
     getPassword: (url, user) => ipcRenderer.invoke('vault:get-password', url, user),
     update: (oldUrl, oldUser, newUrl, newUser, newPass) => ipcRenderer.invoke('vault:update', oldUrl, oldUser, newUrl, newUser, newPass),
     delete: (url, user) => ipcRenderer.invoke('vault:delete', url, user),

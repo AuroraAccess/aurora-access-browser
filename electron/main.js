@@ -171,29 +171,25 @@ function isHttpsExempt(url) {
 }
 
 // ─── Protocol Gate ─────────────────────────────────────────────
-// Only trusted web protocols may load: http(s), ws(s), and the internal
-// panel:// scheme (client-side routed tools), plus the dev server in dev.
-// Everything else — file:, content:, smb:, ftp:, custom URL handlers — is
-// refused, so a page cannot bootstrap a system protocol out of the web.
-// Exemptions mirror HTTPS_EXEMPT_PATTERNS: localhost/devtools/file are app
-// infrastructure, not attacker-controlled targets.
-const ALLOWED_URL_PREFIXES = [
-  /^https?:/i,
+// GUEST (webview) navigation may only load web protocols: https:, http(s)
+// on loopback/dev-server, and the empty about:blank placeholder. file:,
+// data:, blob:, panel:, devtools: and custom schemes are NOT allowed for
+// untrusted web content — a `<webview src>` is attacker-steerable (tab
+// restore / React state), and file: would expose local files to a preloaded
+// webview. App infrastructure (file:// UI, dev server, devtools) is loaded
+// by mainWindow directly and never validated here.
+const GUEST_ALLOWED_URL_PREFIXES = [
+  /^https:/i,
   /^wss?:\/\/localhost/i,
   /^http:\/\/localhost[:/]/i,
   /^http:\/\/127\.0\.0\.1[:/]/i,
-  /^panel:\/\//i,
-  /^about:/i,
-  /^data:/i,
-  /^blob:/i,
-  /^devtools:/i,
-  /^file:/i,
+  /^about:blank$/i,
 ]
 
 function isAllowedNavigation(url) {
   // Missing or garbage scheme → refuse (new URL() would throw on garbage).
-  if (!url || !/^[a-z][a-z0-9+.-]*:/i.test(url)) return false
-  return ALLOWED_URL_PREFIXES.some((re) => re.test(url))
+  if (!url || typeof url !== 'string' || !/^[a-z][a-z0-9+.-]*:/i.test(url)) return false
+  return GUEST_ALLOWED_URL_PREFIXES.some((re) => re.test(url))
 }
 
 function enforceStrictHTTPS() {
@@ -233,8 +229,16 @@ const SENSITIVE_PERMISSIONS = new Set([
   'clipboard-read',
 ])
 
+// Only the app's own UI documents are "internal": the bundled file:// page,
+// internal panel:// routes and DevTools. Loopback HTTP pages, data:, blob:
+// and about: are ordinary web content and must NOT inherit permission grants
+// (isHttpsExempt also covers localhost / data: / blob:, which is only about
+// network protocol handling, not trust).
 function isInternalPage(url) {
-  return isHttpsExempt(url) || url.startsWith('file://')
+  if (!url || typeof url !== 'string') return false
+  if (url.startsWith('file://') || url.startsWith('panel://') || url.startsWith('devtools://')) return true
+  if (isDev && /^http:\/\/localhost:5173\//i.test(url)) return true
+  return false
 }
 
 // ─── Permission Gate ──────────────────────────────────────────────
@@ -571,6 +575,9 @@ function installNewSessionGuards() {
   newSessionGuardsInstalled = true
 
   app.on('session-created', (ses) => {
+    // Privacy guard (tracker blocking + strict HTTPS accounting) must cover
+    // every partition the browser creates, not only defaultSession.
+    try { privacy.attachNewSession(ses) } catch (_) { /* privacy not ready yet */ }
     // Audit TZ rule #4 (Zero-Leak) — unconditional policy: WebRTC must not
     // leak the real IP even when no SOCKS5 proxy is configured; the test
     // env fallback path and late-created sessions inherit it too.
@@ -934,7 +941,9 @@ async function loadDevToolsExtensions() {
   for (const s of [session.defaultSession, session.fromPartition(WEBVIEW_PARTITION)]) {
     if (!s || typeof s.loadExtension !== 'function') continue
     try {
-      await s.loadExtension(extPath, { allowFileAccess: true })
+      // No allowFileAccess: the vendored DevTools extension has <all_urls>
+      // host permissions and must not be able to read file:// URLs.
+      await s.loadExtension(extPath)
     } catch (err) {
       if (!/already installed/i.test(err.message)) {
         console.warn('[DevTools] Failed to load extension:', err.message)
@@ -1022,7 +1031,19 @@ app.whenReady().then(async () => {
     console.error('[Sentinel] Could not restore proxy state; continuing without proxy:', err)
   }
 
-  privacy.attach({ isHttpsExempt })
+  // Attach the privacy/strict-HTTPS guard to EVERY browsing session —
+  // webview tabs run in their own partitions, where listeners registered on
+  // defaultSession never fire.
+  privacy.attach({
+    isHttpsExempt,
+    sessions: [
+      session.defaultSession,
+      session.fromPartition(WEBVIEW_PARTITION),
+      session.fromPartition(YOUTUBE_PARTITION, { cache: false }),
+      translateSession(),
+      session.fromPartition(UPDATER_PARTITION, { cache: false }),
+    ].filter(Boolean),
+  })
 
   // Startup order (performance): the window used to appear only AFTER the
   // DevTools extension was loaded — every launch waited on file I/O that the
@@ -1182,7 +1203,13 @@ ipcMain.handle('system:stats', async () => {
 
 // ─── Site Inspector IPC ───────────────────────────────────────────
 ipcMain.handle('site:inspect', async (_event, url) => {
-  return inspector.inspect(url)
+  try {
+    const target = vStr(url, { field: 'url', max: 2048 }).trim()
+    if (!target) return { ok: false, error: 'Invalid URL' }
+    return inspector.inspect(target)
+  } catch (e) {
+    return { ok: false, error: e.message || 'Invalid URL' }
+  }
 })
 
 // ─── Password Audit IPC ───────────────────────────────────────────
@@ -1221,13 +1248,46 @@ ipcMain.handle('vault:is-unlocked', async () => {
   return vault.isUnlocked()
 })
 
+// Brute-force softening for the master password: after 5 consecutive wrong
+// attempts each further attempt is delayed exponentially (capped at 30s).
+let unlockFailures = 0
+let unlockBlockedUntil = 0
+
 ipcMain.handle('vault:setup', async (_event, password) => {
-  return vault.setup(password)
+  try {
+    const pw = vStr(password, { field: 'password', max: 1024 })
+    const res = vault.setup(pw)
+    if (res.ok) armVaultIdleLock()
+    return res
+  } catch (e) {
+    return { ok: false, error: e.message }
+  }
 })
 
 ipcMain.handle('vault:unlock', async (_event, password) => {
-  armVaultIdleLock()
-  return vault.unlock(password)
+  try {
+    const pw = vStr(password, { field: 'password', max: 1024 })
+    const now = Date.now()
+    if (now < unlockBlockedUntil) {
+      const wait = Math.ceil((unlockBlockedUntil - now) / 1000)
+      return { ok: false, error: `Too many attempts. Try again in ${wait}s` }
+    }
+    armVaultIdleLock()
+    const res = vault.unlock(pw)
+    if (res.ok) {
+      unlockFailures = 0
+      unlockBlockedUntil = 0
+    } else {
+      unlockFailures += 1
+      if (unlockFailures >= 5) {
+        const delay = Math.min(30000, 1000 * (2 ** (unlockFailures - 5)))
+        unlockBlockedUntil = Date.now() + delay
+      }
+    }
+    return res
+  } catch (e) {
+    return { ok: false, error: e.message }
+  }
 })
 
 ipcMain.handle('vault:lock', async () => {
@@ -1283,28 +1343,71 @@ ipcMain.handle('vault:get', async () => {
   return vault.getLogins()
 })
 
+// Metadata-only match list: the renderer gets url/username/flags, NEVER the
+// stored passwords or ciphertext columns. Passwords are fetched one entry
+// at a time via vault:get-password only when the user asks to autofill.
 ipcMain.handle('vault:find-for-url', async (_event, url) => {
-  armVaultIdleLock()
-  return vault.findForUrl(url)
+  try {
+    const u = vNonEmpty(url, { field: 'url', max: 2048 })
+    armVaultIdleLock()
+    return vault.findForUrl(u).map((entry) => {
+      const hasTwoFactor = Boolean(entry.twoFactorSecretEnc || entry.twoFactorSecret)
+      const { password, passwordEnc: _pe, twoFactorSecret, twoFactorSecretEnc: _te, ...rest } = entry
+      return { ...rest, hasTwoFactor }
+    })
+  } catch (e) {
+    return []
+  }
+})
+
+ipcMain.handle('vault:match-login', (_event, url, username, password) => {
+  try {
+    const u = vNonEmpty(url, { field: 'url', max: 2048 })
+    const user = vNonEmpty(username, { field: 'username', max: 256 })
+    const pass = vStr(password, { field: 'password', max: 1024 })
+    armVaultIdleLock()
+    return { ok: true, match: vault.matchesPassword(u, user, pass) }
+  } catch (e) {
+    return { ok: false, match: false, error: e.message }
+  }
 })
 
 ipcMain.handle('vault:get-password', (_event, url, username) => {
-  armVaultIdleLock()
-  vNonEmpty(url, { field: 'url', max: 2048 })
-  vNonEmpty(username, { field: 'username', max: 256 })
-  // Decrypts exactly one password in the main process — the renderer asked
-  // for it explicitly (autofill). Never part of a bulk listing.
-  return vault.getPassword(url, username)
+  try {
+    armVaultIdleLock()
+    const u = vNonEmpty(url, { field: 'url', max: 2048 })
+    const user = vNonEmpty(username, { field: 'username', max: 256 })
+    // Decrypts exactly one password in the main process — the renderer asked
+    // for it explicitly (autofill). Never part of a bulk listing.
+    return vault.getPassword(u, user)
+  } catch (e) {
+    return null
+  }
 })
 
 ipcMain.handle('vault:update', (_e, oldUrl, oldUser, newUrl, newUser, newPass) => {
-  armVaultIdleLock()
-  return vault.updateEntry(oldUrl, oldUser, newUrl, newUser, newPass)
+  try {
+    armVaultIdleLock()
+    const oUrl = vNonEmpty(oldUrl, { field: 'oldUrl', max: 2048 })
+    const oUser = vNonEmpty(oldUser, { field: 'oldUser', max: 256 })
+    const nUrl = vNonEmpty(newUrl, { field: 'newUrl', max: 2048 })
+    const nUser = vNonEmpty(newUser, { field: 'newUser', max: 256 })
+    const nPass = vNonEmpty(newPass, { field: 'newPass', max: 1024 })
+    return vault.updateEntry(oUrl, oUser, nUrl, nUser, nPass)
+  } catch (e) {
+    return { ok: false, error: e.message }
+  }
 })
 
 ipcMain.handle('vault:delete', (_e, url, user) => {
-  armVaultIdleLock()
-  return vault.deleteEntry(url, user)
+  try {
+    armVaultIdleLock()
+    const u = vNonEmpty(url, { field: 'url', max: 2048 })
+    const user2 = vNonEmpty(user, { field: 'username', max: 256 })
+    return vault.deleteEntry(u, user2)
+  } catch (e) {
+    return { ok: false, error: e.message }
+  }
 })
 
 // ─── Vault 2FA (TOTP) IPC ───────────────────────────────────────
@@ -1351,18 +1454,23 @@ const videoHub = new VideoTranslationHub({
 })
 
 ipcMain.handle('vault:set-2fa', (_e, url, user, secret) => {
-  armVaultIdleLock()
   try {
-    return vault.setTwoFactorSecret(url, user, secret)
+    armVaultIdleLock()
+    const u = vNonEmpty(url, { field: 'url', max: 2048 })
+    const user2 = vNonEmpty(user, { field: 'username', max: 256 })
+    const s = secret == null ? '' : vStr(secret, { field: 'secret', max: 256 })
+    return vault.setTwoFactorSecret(u, user2, s)
   } catch (e) {
     return { ok: false, error: e.message }
   }
 })
 
 ipcMain.handle('vault:get-totp', (_e, url, user) => {
-  armVaultIdleLock()
   try {
-    return vault.getTotpCode(url, user)
+    armVaultIdleLock()
+    const u = vNonEmpty(url, { field: 'url', max: 2048 })
+    const user2 = vNonEmpty(user, { field: 'username', max: 256 })
+    return vault.getTotpCode(u, user2)
   } catch (e) {
     return { ok: false, error: e.message }
   }
@@ -1372,19 +1480,31 @@ ipcMain.handle('vault:get-totp', (_e, url, user) => {
 // The audio lives ONLY in RAM inside the hub and is served to the page
 // through a 127.0.0.1 hub — no CORS, no disk writes, evicted on stop/TTL.
 ipcMain.handle('video:get-translation', async (_e, videoUrl, opts) => {
-  if (!videoUrl || !/^https?:\/\//i.test(String(videoUrl))) {
-    return { ok: false, status: 'FAILED', error: 'Invalid video URL' }
+  try {
+    const url = vWebUrl(videoUrl, { field: 'videoUrl' })
+    const host = new URL(url).hostname.toLowerCase()
+    const isYouTube = /(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$/.test(host)
+    if (!isYouTube) {
+      return { ok: false, status: 'FAILED', error: 'Only YouTube video URLs are supported' }
+    }
+    const safeOpts = {}
+    if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
+      if (typeof opts.originalLanguage === 'string') safeOpts.originalLanguage = opts.originalLanguage.slice(0, 16)
+      if (typeof opts.translationLanguage === 'string') safeOpts.translationLanguage = opts.translationLanguage.slice(0, 16)
+    }
+    return videoHub.translate(url, safeOpts)
+  } catch (e) {
+    return { ok: false, status: 'FAILED', error: e.message || 'Invalid video URL' }
   }
-  return videoHub.translate(String(videoUrl), opts || {})
 })
 
 ipcMain.handle('video:release', (_e, sessionId) => {
-  videoHub.release(sessionId)
+  try { videoHub.release(vStr(sessionId, { field: 'sessionId', max: 64 })) } catch (_) {}
   return { ok: true }
 })
 
 ipcMain.handle('video:touch', (_e, sessionId) => {
-  videoHub.touch(sessionId)
+  try { videoHub.touch(vStr(sessionId, { field: 'sessionId', max: 64 })) } catch (_) {}
   return { ok: true }
 })
 
@@ -1470,7 +1590,7 @@ ipcMain.handle('updater:install', () => {
 // RAM-only media session's caches (nothing on disk to clean by design).
 ipcMain.handle('video:leave', async (_e, sessionId) => {
   try {
-    if (sessionId) videoHub.release(sessionId)
+    if (sessionId != null) videoHub.release(vStr(sessionId, { field: 'sessionId', max: 64 }))
     const ytSession = session.fromPartition(YOUTUBE_PARTITION, { cache: false })
     await ytSession.clearCache()
     await ytSession.clearStorageData({
@@ -1488,8 +1608,13 @@ ipcMain.handle('video:leave', async (_e, sessionId) => {
 // contacted from the main process through a RAM-only session (no cookies,
 // no disk cache, proxy + masked UA) — never the user's browsing identity.
 ipcMain.handle('page:translate-text', async (_e, payload) => {
-  const { text, from, to } = payload || {}
   try {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Invalid payload' }
+    }
+    const text = vStr(payload.text, { field: 'text', max: 2000 })
+    const from = payload.from == null ? 'auto' : vStr(payload.from, { field: 'from', max: 16 })
+    const to = payload.to == null ? 'ru' : vStr(payload.to, { field: 'to', max: 16 })
     return await translateText({ session: translateSession(), text, from, to })
   } catch (e) {
     return { ok: false, error: e.message || 'Translation failed' }
@@ -1503,9 +1628,10 @@ ipcMain.handle('env:get-webview-preload', async () => {
 // Navigation helpers for webview
 ipcMain.handle('nav:get-title', async (_event, url) => {
   try {
-    return new URL(url).hostname
+    const u = vStr(url, { field: 'url', max: 2048 })
+    return new URL(u).hostname
   } catch {
-    return url
+    return ''
   }
 })
 
@@ -1515,15 +1641,15 @@ ipcMain.handle('downloads:get-all', async () => {
 })
 
 ipcMain.handle('downloads:open-file', async (_e, id) => {
-  return downloadManager.openFile(id)
+  try { return downloadManager.openFile(vStr(id, { field: 'id', max: 128 })) } catch (e) { return { ok: false, error: e.message } }
 })
 
 ipcMain.handle('downloads:show-in-folder', async (_e, id) => {
-  return downloadManager.showInFolder(id)
+  try { return downloadManager.showInFolder(vStr(id, { field: 'id', max: 128 })) } catch (e) { return { ok: false, error: e.message } }
 })
 
 ipcMain.handle('downloads:cancel', async (_e, id) => {
-  return downloadManager.cancel(id)
+  try { return downloadManager.cancel(vStr(id, { field: 'id', max: 128 })) } catch (e) { return { ok: false, error: e.message } }
 })
 
 ipcMain.handle('downloads:clear', async () => {

@@ -25,8 +25,8 @@ if (typeof window !== 'undefined' && !window.electronAPI) {
         return sessionStorage.getItem('aurora_vault_unlocked') === 'true';
       },
       setup: async (password) => {
-        if (!password || password.length < 4) {
-          return { ok: false, error: 'Password too short' };
+        if (!password || password.length < 8) {
+          return { ok: false, error: 'Password too short (minimum 8 characters)' };
         }
         localStorage.setItem('aurora_vault_master', password);
         sessionStorage.setItem('aurora_vault_unlocked', 'true');
@@ -105,6 +105,14 @@ if (typeof window !== 'undefined' && !window.electronAPI) {
         const raw = localStorage.getItem('aurora_vault_logins');
         const list = raw ? JSON.parse(raw) : [];
         return list.filter(l => l.url === url).map(l => ({ url: l.url, username: l.username }));
+      },
+      matchesLogin: async (url, user, password) => {
+        const isUnlocked = sessionStorage.getItem('aurora_vault_unlocked') === 'true';
+        if (!isUnlocked) return { ok: false, match: false };
+        const raw = localStorage.getItem('aurora_vault_logins');
+        const list = raw ? JSON.parse(raw) : [];
+        const item = list.find(l => l.url === url && l.username === user);
+        return { ok: true, match: !!item && item.password === password };
       },
       audit: async () => {
         const isUnlocked = sessionStorage.getItem('aurora_vault_unlocked') === 'true';

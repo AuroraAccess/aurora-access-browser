@@ -10,8 +10,8 @@
  */
 const crypto = require('crypto')
 const https = require('https')
-const { getProxyConfig } = require('./proxy')
 const { Socks5HttpsAgent } = require('./socks5')
+const { resolveSocks5Endpoint } = require('./proxy-resolve')
 
 const COMMON_PASSWORDS = new Set([
   '123456', 'password', '123456789', '12345678', '12345', 'qwerty',
@@ -62,7 +62,11 @@ function hibpCheck(password) {
     const prefix = hash.slice(0, 5)
     const suffix = hash.slice(5)
 
-    const socks = getProxyConfig()
+    const socks = resolveSocks5Endpoint()
+    if (socks && socks.error) {
+      resolve({ ok: false, error: socks.error })
+      return
+    }
     // Tunnel the breach check through the proxy too, so the HIBP lookup does
     // not expose the real IP.
     const agent = socks ? new Socks5HttpsAgent(socks) : null

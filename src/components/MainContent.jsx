@@ -320,8 +320,11 @@ function ElectronWebview({ url, partition, onLoadStart, onLoadStop, onTitleChang
           // genuinely new or CHANGED passwords surface the save prompt.
           const saved = await window.electronAPI.vault.findForUrl(url);
           const same = (saved || []).find(s => s.username === data.u);
-          if (same && same.password === data.p) {
-            return; // nothing new to save
+          if (same) {
+            // findForUrl no longer returns passwords: ask the main process
+            // for a constant-time comparison instead.
+            const m = await window.electronAPI.vault.matchesLogin(url, data.u, data.p);
+            if (m && m.ok && m.match) return; // nothing new to save
           }
           if (window.onVaultCapture) {
             window.onVaultCapture(url, data.u, data.p, !!same);

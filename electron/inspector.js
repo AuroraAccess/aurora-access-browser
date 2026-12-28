@@ -16,14 +16,39 @@ const net = require('net')
 const tls = require('tls')
 const https = require('https')
 const { URL } = require('url')
-const { getProxyConfig } = require('./proxy')
 const { connectThroughSocks5, Socks5HttpsAgent } = require('./socks5')
+const { resolveSocks5Endpoint } = require('./proxy-resolve')
 
 // SNI must not be an IP literal (RFC 6066), so omit it for address targets.
 const sniFor = (host) => (net.isIP(host) ? undefined : host)
 
+// Inspector is an external-site probe, never an SSRF gadget into loopback,
+// link-local or RFC1918 targets.
+function isPrivateHost(host) {
+  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '')
+  if (!h) return true
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true
+  if (net.isIPv4(h)) {
+    const [a, b] = h.split('.').map(Number)
+    if (a === 10 || a === 127 || a === 0) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    return false
+  }
+  if (net.isIPv6(h)) {
+    if (h === '::1' || h === '::') return true
+    if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true
+    if (h.startsWith('::ffff:')) return isPrivateHost(h.slice(7))
+    return false
+  }
+  return false
+}
+
 async function checkTls(host, port = 443, timeout = 8000) {
-  const socks = getProxyConfig()
+  const socks = resolveSocks5Endpoint()
+  if (socks && socks.error) return { ok: false, error: socks.error }
   let tunnel
 
   if (socks) {
@@ -89,7 +114,11 @@ async function checkTls(host, port = 443, timeout = 8000) {
 
 function fetchHeaders(urlStr, timeout = 8000) {
   return new Promise((resolve) => {
-    const socks = getProxyConfig()
+    const socks = resolveSocks5Endpoint()
+    if (socks && socks.error) {
+      resolve({ ok: false, error: socks.error })
+      return
+    }
     // keepAlive is off, so the agent exists purely to tunnel this one request —
     // destroy it as soon as the request settles rather than leaving it behind.
     const agent = socks ? new Socks5HttpsAgent(socks) : null
@@ -182,6 +211,9 @@ async function inspect(targetUrl) {
     return { ok: false, error: 'Only https:// sites can be inspected (Strict HTTPS mode)' }
   }
   const host = url.hostname
+  if (isPrivateHost(host)) {
+    return { ok: false, error: 'Local and private network hosts cannot be inspected' }
+  }
 
   const [tlsInfo, headerInfo] = await Promise.all([
     checkTls(host, 443),
@@ -228,4 +260,4 @@ async function inspect(targetUrl) {
   }
 }
 
-module.exports = { inspect }
+module.exports = { inspect, isPrivateHost }

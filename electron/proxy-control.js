@@ -105,6 +105,9 @@ function persist() {
   if (!file) return
   try {
     fs.writeFileSync(file, JSON.stringify(state, null, 2), { mode: 0o600 })
+    // writeFileSync's mode only applies when the file is CREATED; an existing
+    // file with broader permissions would keep them. Enforce owner-only.
+    try { fs.chmodSync(file, 0o600) } catch (_) { /* best effort on odd filesystems */ }
   } catch (err) {
     console.error(`[Sentinel] Could not persist proxy state: ${err.message}`)
   }

@@ -131,40 +131,68 @@ function op_instinct_trigger(biometrics) {
 
 /**
  * PURITY_VERIFY — Real file integrity check via SHA-256.
- * Verifies core electron files haven't been tampered.
+ *
+ * Compares the live hash of every core file against the baseline recorded in
+ * electron/core-hashes.json. The previous implementation only hashed files
+ * and reported ok:true without ever comparing against anything (and included
+ * a non-existent rcf/device.js, so it always reported TAMPERED).  Regenerate
+ * the manifest after release changes with: node bin/hash-core.js
  */
+const CORE_HASH_MANIFEST = path.join(__dirname, 'core-hashes.json')
+const CORE_FILES = ['main.js', 'acode-vm.js']
+
 function op_purity_verify() {
-  const coreFiles = [
-    path.join(__dirname, 'main.js'),
-    path.join(__dirname, 'rcf/device.js'),
-    path.join(__dirname, 'acode-vm.js'),
-  ]
-
   const results = []
+  let manifest = null
+  try {
+    manifest = JSON.parse(fs.readFileSync(CORE_HASH_MANIFEST, 'utf8'))
+  } catch (e) {
+    return {
+      ok: false,
+      files: results,
+      error: `Core hash manifest unreadable: ${e.message}`,
+      verdict: 'TAMPERED',
+    }
+  }
 
-  for (const filePath of coreFiles) {
+  for (const name of CORE_FILES) {
+    const filePath = path.join(__dirname, name)
     try {
       const content = fs.readFileSync(filePath)
       const hash = crypto.createHash('sha256').update(content).digest('hex')
+      const expected = manifest && typeof manifest[name] === 'string' ? manifest[name].toLowerCase() : null
+      if (!expected) {
+        results.push({ file: name, hash: hash.slice(0, 16) + '…', ok: false, error: 'no baseline hash' })
+        continue
+      }
+      const ok = crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(expected, 'hex'))
       results.push({
-        file: path.basename(filePath),
+        file: name,
         hash: hash.slice(0, 16) + '…',
-        ok: true,
+        ok,
+        ...(ok ? {} : { error: 'hash mismatch' }),
       })
     } catch (e) {
-      results.push({ file: path.basename(filePath), ok: false, error: e.message })
+      results.push({ file: name, ok: false, error: e.message })
     }
   }
 
   return {
-    ok: results.every(r => r.ok),
+    ok: results.length > 0 && results.every(r => r.ok),
     files: results,
-    verdict: results.every(r => r.ok) ? 'PURITY_PASS' : 'TAMPERED',
+    verdict: results.length > 0 && results.every(r => r.ok) ? 'PURITY_PASS' : 'TAMPERED',
   }
 }
 
+// Per-process attestation key, generated freshly at boot. This is NOT a
+// zero-knowledge proof (the old implementation used a hardcoded HMAC key in
+// source, so every "proof" was forgeable by anyone). It is an opaque
+// per-run attestation token; real ZK would require a proving system and a
+// verifier key that is not embedded in the same bundle.
+const ATTESTATION_KEY = crypto.randomBytes(32)
+
 /**
- * ZK_VERIFY — Identity verification using HMAC as a ZK-proof simulation.
+ * ZK_VERIFY — per-process attestation token (see ATTESTATION_KEY note).
  */
 function op_zk_verify() {
   try {
@@ -175,7 +203,7 @@ function op_zk_verify() {
       arch:    process.arch,
     }
     const proof = crypto
-      .createHmac('sha256', 'aurora-rcf-pl-master')
+      .createHmac('sha256', ATTESTATION_KEY)
       .update(JSON.stringify(identity))
       .digest('hex')
       .toUpperCase()

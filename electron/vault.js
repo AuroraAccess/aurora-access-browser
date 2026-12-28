@@ -43,7 +43,12 @@ const ALGORITHM = 'aes-256-gcm'
 const IV_LENGTH = 16
 const SALT_LENGTH = 64
 const KEY_LENGTH = 32
-const ITERATIONS = 100000
+// New vaults use 210k rounds. Existing vaults keep the iteration count they
+// were created with (stored in vault-verify.enc), and legacy V1 records were
+// always encrypted with 100k — changing either would lock users out.
+const ITERATIONS = 210000
+const LEGACY_ITERATIONS = 100000
+const MIN_MASTER_LENGTH = 8
 const HKDF_INFO = Buffer.from('aurora-vault-record-v2', 'utf8')
 
 // Where the vault files live. Injectable for tests (see setUserDataDir); the
@@ -83,8 +88,8 @@ class Vault {
     if (this.isSetup()) {
       return { ok: false, error: 'Master password already set' }
     }
-    if (!masterPassword || masterPassword.length < 4) {
-      return { ok: false, error: 'Password too short' }
+    if (typeof masterPassword !== 'string' || masterPassword.length < MIN_MASTER_LENGTH) {
+      return { ok: false, error: `Password too short (minimum ${MIN_MASTER_LENGTH} characters)` }
     }
 
     const salt = crypto.randomBytes(SALT_LENGTH)
@@ -97,6 +102,7 @@ class Vault {
       salt: salt.toString('hex'),
       hash: hash.toString('hex'),
       salt2: salt2.toString('hex'),
+      iterations: ITERATIONS,
     }
     writeFileAtomic(this.verifyPath, JSON.stringify(verification))
 
@@ -116,8 +122,12 @@ class Vault {
       const verification = JSON.parse(fs.readFileSync(this.verifyPath, 'utf8'))
       const salt = Buffer.from(verification.salt, 'hex')
       const storedHash = verification.hash
+      // Old verify files predate the iterations field → 100k rounds.
+      const iterations = (Number.isInteger(verification.iterations) && verification.iterations > 0)
+        ? verification.iterations
+        : LEGACY_ITERATIONS
 
-      const hash = crypto.pbkdf2Sync(masterPassword, salt, ITERATIONS, KEY_LENGTH, 'sha512')
+      const hash = crypto.pbkdf2Sync(masterPassword, salt, iterations, KEY_LENGTH, 'sha512')
       // Audit TZ rule #5: constant-time comparison (timing-safe) and
       // immediate zeroing of the intermediate key material — nothing left
       // for a memory-scraping process to recover.
@@ -136,10 +146,11 @@ class Vault {
         writeFileAtomic(this.verifyPath, JSON.stringify({
           ...verification,
           salt2: salt2.toString('hex'),
+          iterations,
         }))
       }
 
-      this.masterKey = crypto.pbkdf2Sync(masterPassword, salt2, ITERATIONS, KEY_LENGTH, 'sha512')
+      this.masterKey = crypto.pbkdf2Sync(masterPassword, salt2, iterations, KEY_LENGTH, 'sha512')
       // Audit TZ rule #5: this.masterKey is the only long-lived copy of the
       // derived key (zeroized by lock()). Master password stays a JS string
       // (not zeroable by the language); it never leaves the main process.
@@ -190,7 +201,7 @@ class Vault {
   // Legacy V1: derived from the master PASSWORD itself — only usable while
   // the password is in scope during unlock/setup migration.
   _legacyRecordKey(password, salt) {
-    return crypto.pbkdf2Sync(password, salt, ITERATIONS, KEY_LENGTH, 'sha512')
+    return crypto.pbkdf2Sync(password, salt, LEGACY_ITERATIONS, KEY_LENGTH, 'sha512')
   }
 
   _encrypt(text) {
@@ -313,7 +324,10 @@ class Vault {
   _save(items) {
     this._requireUnlocked()
     const encryptedItems = items.map(item => {
-      const { password, twoFactorSecret, ...rest } = item
+      // Drop BOTH stale encrypted columns before re-encrypting: _load()
+      // spreads the raw record, so leaving twoFactorSecretEnc in `rest`
+      // could resurrect a cleared secret on the next save.
+      const { password, twoFactorSecret, passwordEnc: _pe, twoFactorSecretEnc: _te, ...rest } = item
       const stored = {
         ...rest,
         passwordEnc: this._encrypt(password),
@@ -463,6 +477,20 @@ class Vault {
       i => this._normalizeUrl(i.url) === this._normalizeUrl(url) && i.username === username
     )
     return entry ? this._decrypt(entry.passwordEnc) : null
+  }
+
+  /**
+   * Constant-time check whether the given password matches a stored entry.
+   * Used by the capture-dedupe path so the renderer can ask "is this the
+   * same password?" without ever receiving stored passwords in bulk.
+   */
+  matchesPassword(url, username, password) {
+    this._requireUnlocked()
+    const stored = this.getPassword(url, username)
+    if (typeof stored !== 'string' || typeof password !== 'string') return false
+    const a = crypto.createHash('sha256').update(stored, 'utf8').digest()
+    const b = crypto.createHash('sha256').update(password, 'utf8').digest()
+    return crypto.timingSafeEqual(a, b)
   }
 
   /** Password only for entries whose host matches the given URL. */
