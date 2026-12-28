@@ -37,7 +37,7 @@ jobs:
       # once every platform has attached its artifacts.
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        os: [macos-15-intel, windows-latest, ubuntu-latest]
 
     steps:
       - name: Checkout
